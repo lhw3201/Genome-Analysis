@@ -1,0 +1,681 @@
+---
+title: "The data analysis of KRAS-mutated lung carcinoma and in-depth insight into potential target molecule of therapy"
+subtitle: |
+  Genome Analysis (AY 2022 - 2023)
+author: 
+- Yoonji Kang
+- Soyeon Kim
+- Haeun Lee
+- Rune Vuerstaek
+date: 08.May.2023
+output:
+  pdf_document:
+    dev: png
+    toc: true
+  html_document:
+    df_print: paged
+    toc: true
+header-includes: \setlength{\emergencystretch}{3em}
+---
+
+Load the required packages.
+```{r global_options, include=FALSE}
+knitr::opts_chunk$set(fig.align = 'center')
+knitr::opts_chunk$set(out.width = '60%')
+knitr::opts_chunk$set(fig.width=12, fig.height=8)
+
+library("ArrayExpress")
+library("arrayQualityMetrics")
+library("ggplot2")
+library("limma")
+library("oligo")
+library("siggenes")
+library("affy")
+library("pd.huex.1.0.st.v2")
+library("RSQLite")
+library("DBI")
+library("htmltools")
+library("biomaRt")
+library("tximport")
+library("genefilter")
+library("AnnotationDbi")
+library("hgu133plus2.db")
+library("annotate")
+library("dplyr")
+library("GO.db")
+library("edgeR")
+```
+
+# Microarray data
+
+## General info
+
+Microarray type: A-AFFY-44 Affymetrix GeneChip Human Genome U133 Plus 2.0 [HG-U133_Plus_2]
+
+# 1. Data Preparation
+
+Microarray datasets are from E-GEOD-40517 database. Datasets consist of Ras-active lung samples, Med23-knockdown Ras-active lung samples, and Elk1-knockdown Ras-active lung samples, each with three replicates. 
+```{r}
+ID <- "E-GEOD-40517"
+
+celfiles <- list.celfiles("./E-GEOD-40517")
+
+# Using 'read.celfiles' in 'oligo' package, read in the CEL files
+lung.raw <- read.celfiles(paste0(rep("./E-GEOD-40517/", length(celfiles)), celfiles))
+
+# Using the 'ReadAffy' function in 'affy' package, returns affybatch class in the CEL files
+lung.affybatch <- ReadAffy(filenames = paste0('./E-GEOD-40517/', celfiles), phenoData = pData(lung.raw))
+
+# Check the downloaded datasets
+dim(exprs(lung.raw))
+head(exprs(lung.raw))
+```
+
+## Sample Annotation
+
+```{r}
+# read annotation file
+sdrf <- read.delim("E-GEOD-40517/E-GEOD-40517.sdrf.txt")
+# print only desired columns
+print(sdrf[,c("Source.Name","Comment..Sample_source_name.","Array.Design.REF", "Characteristics..disease.", "FactorValue.genotype.")])
+```
+
+# 2. Microarray Preprocessing
+## Performing QC of raw datasets before preprocessing
+```{r}
+arrayQualityMetrics(expressionset = lung.affybatch,
+                    outdir = "Quality report lung raw data",
+                    do.logtransform = TRUE, 
+                    force=TRUE)
+```
+
+```{r}
+htmltools::includeHTML("./Quality report lung raw data/index.html")
+```
+
+## Normalization
+```{r}
+# Normalization using RMA method. 
+lung.norm <- affy::rma(lung.affybatch)
+```
+## Performing QC of normalized datasets after preprocessing
+
+```{r}
+arrayQualityMetrics(expressionset = lung.norm,
+                    outdir = "Quality report lung normalized data",
+                    do.logtransform = TRUE,
+                    force=TRUE)
+```
+
+```{r}
+htmltools::includeHTML("./Quality report lung normalized data/index.html")
+```
+
+```{r}
+# check the effect of preprocessing
+dim(lung.raw)
+dim(lung.norm)
+```
+The background correction step attempts to remove non-specific hybridization and other sources of noise from the raw expression data. This can lead to a reduction in the number of features in the dataset, as some probes may be deemed non-specific and removed from the analysis. Additionally, the normalization step in RMA attempts to adjust for systematic variations between arrays, which can also result in some features being deemed unreliable and excluded from the analysis. 
+
+```{r}
+boxplot(exprs(lung.norm))
+```
+
+# 3. Differential Expression Analysis
+
+## Creating subsets
+To perform pairwise t-test, we divided datasets into three subsets.
+```{r}
+# Create a vector of population information
+population_info <- character(length(lung.norm$index)) # Initialize a character vector of the same length as index column
+population_info[1:3] <- "Ctrl" # Assign "ctrl" label to index 1 to 3
+population_info[4:6] <- "siMed23" # Assign "med23" label to index 4 to 6
+population_info[7:9] <- "siElk1" # Assign "elk1" label to index 7 to 9
+
+# Add the population information as metadata to the CEL file
+lung.norm$population <- population_info
+```
+
+```{r}
+#Use phenoData to check which columns go with which population
+pData(lung.norm)
+```
+
+```{r}
+# Add columnm of sample_gse to label each dots on MDS plot
+lung.norm$sample_gse <- sdrf$Source.Name
+```
+
+```{r}
+mds_microarray <- plotMDS(lung.norm, dim = c(1,5), plot = FALSE)
+
+# Define a function to make MDS plot
+ggplotMDS <- function(mds_microarray, metadata, param, dim1, dim2, label){
+  
+  dataMDS <- data.frame(mds_microarray$eigen.vectors)
+  
+  i <- metadata[colnames(metadata) == param]
+  l <- metadata[colnames(metadata) == label]
+
+  plot <- ggplot(data = dataMDS, aes(x = dataMDS[,dim1],
+                                     y = dataMDS[,dim2])) +
+    geom_point(aes(colour = as.factor(i[,1])), size = 2)+
+    labs(x = paste0("Dimension", dim1), y = paste0("Dimension", dim2),
+         colour = param) +
+    geom_text(aes(label = l[,1], colour = as.factor(i[,1])),
+              size = 2.8, vjust = -0.5) +
+    theme(axis.title.x = element_text(size = 12),
+          axis.title.y = element_text(size = 12),
+          legend.text = element_text(size  = 10),
+          legend.title = element_text(size = 11, face = "bold"))
+  
+return(plot)
+}
+```
+
+```{r}
+# Make MDS plot 
+ggplotMDS(mds_microarray, as.data.frame(pData(lung.norm)), 'population', 1, 2, 'sample_gse')
+```
+
+## Moderated t-statistic
+
+The moderated t-statistic is used to test the mean expression level comparison between two samples
+```{r}
+# Convert column 'population' into factor variable
+lung.norm$population <- factor(lung.norm$population)
+# Specify the effect of 'population' without using the intercept
+design <- model.matrix(~0 + population, data = lung.norm)
+design
+```
+
+```{r}
+# Define the contrast(s) we want to test: Ctrl Vs siMed23, Ctrl Vs siElk1 and siMed23 Vs siElk1
+ctrl_med23.ContrMatrix <- makeContrasts(CtrlvsMed23 = populationsiMed23 - populationCtrl, 
+                                        levels = colnames(design))
+ctrl_elk1.ContrMatrix <- makeContrasts(CtrlvsElk1 = populationsiElk1 - populationCtrl, 
+                                       levels = colnames(design))
+```
+
+```{r}
+# Fitting linear models to normalized data 
+fit <- lmFit(lung.norm, design)
+
+# Specify gene expression values in linear fitting model 'fit' 
+ctrl_med23.Fit <- contrasts.fit(fit, contrasts = ctrl_med23.ContrMatrix)
+ctrl_elk1.Fit <- contrasts.fit(fit, contrasts = ctrl_elk1.ContrMatrix)
+
+# Stabilize the variance estimates 
+ctrl_med23.eFit <- eBayes(ctrl_med23.Fit)
+ctrl_elk1.eFit <- eBayes(ctrl_elk1.Fit)
+
+# Adjust p value with BH methods
+ctrl_med23.Moderated_t <- topTable(ctrl_med23.eFit, adjust.method = "BH", coef = 1, 
+                          sort.by = 'p', number = nrow(lung.norm))
+ctrl_elk1.Moderated_t <- topTable(ctrl_elk1.eFit, adjust.method = "BH", coef = 1, 
+                          sort.by = 'p', number = nrow(lung.norm))
+```
+
+```{r}
+# Extract differentially expressed genes
+ctrl_med23.DE <- ctrl_med23.Moderated_t[ctrl_med23.Moderated_t$adj.P.Val < 0.05, ]
+ctrl_elk1.DE <- ctrl_elk1.Moderated_t[ctrl_elk1.Moderated_t$adj.P.Val < 0.05, ]
+
+# Show the first few rows of DE genes
+head(ctrl_med23.DE)
+head(ctrl_elk1.DE)
+
+# Get dimensions DE genes data-frames
+dim(ctrl_med23.DE)
+dim(ctrl_elk1.DE)
+```
+
+## Results plots 
+
+The MA-plot, volcano plot, p-value distribution histogram and MDS plot are used to visualize the results. 
+```{r}
+# Make MA-plots
+par(mfrow=c(1,2))
+plot(-log(ctrl_med23.Moderated_t$AveExpr),
+     ctrl_med23.Moderated_t$logFC, col=as.factor(ctrl_med23.Moderated_t$adj.P.Val < 0.05), 
+     pch=20, cex=0.25, 
+     xlab = "A", ylab = "M", main = "Ctrl vs. siMed23")
+
+plot(-log(ctrl_elk1.Moderated_t$AveExpr),
+     ctrl_elk1.Moderated_t$logFC, col=as.factor(ctrl_elk1.Moderated_t$adj.P.Val < 0.05), 
+     pch=20, cex=0.25, 
+     xlab = "A", ylab = "M", main = "Ctrl vs. siElk1")
+```
+
+The pink dots on MA-plots represent the significantly expressed genes. The siMed23 datasets have many genes that are significantly expressed compared to control. 
+
+```{r}
+# Make volcano plots
+par(mfrow=c(1,2))
+limma::volcanoplot(ctrl_med23.eFit, highlight = 25, main = "Ctrl vs. siMed23")
+limma::volcanoplot(ctrl_elk1.eFit, highlight = 25, main = "Ctrl vs. siElk1")
+```
+
+The blue dots indicate upregulated or downregulated genes compared to another dataset. The genes on right top part of volcano plot refers the upregulated genes and left top part involves downregulated genes. 
+
+```{r}
+# Make historgram of p-value distribution
+par(mfrow=c(1,2))
+hist(ctrl_med23.Moderated_t$P.Value, xlab = "P-vales", main = "Ctrl vs. siMed23")
+hist(ctrl_elk1.Moderated_t$P.Value, xlab = "P-vales", main = "Ctrl vs. siElk1")
+```
+All three subsets have most of p-values around zero. 
+
+# 4.Annotation
+
+To annotate differentially expressed genes, 'hgu133plus2' resource is used. 
+```{r}
+getAnnMap("ENTREZID", "hgu133plus2", load=TRUE)
+
+# Replace data with our dataset
+setnames <- featureNames(lung.norm)
+length(setnames)
+annotation(lung.affybatch)
+geneID <- getEG(setnames, "hgu133plus2.db")
+length(geneID)
+sym <- getSYMBOL(setnames, "hgu133plus2.db" )
+```
+
+```{r}
+length(unique(geneID))
+```
+
+```{r}
+# Get the gene symbols and gene names for the probe sets in the lung.norm dataset
+anno <- AnnotationDbi::select(hgu133plus2.db, keys = featureNames(lung.norm), 
+                              columns = c("SYMBOL", "GENENAME"), 
+                              keytype = "PROBEID" )
+dim(anno)
+length(unique(anno$PROBEID))
+
+# Remove any rows with 'NA'
+anno <- subset(anno, !is.na(SYMBOL))
+dim(anno)
+```
+
+```{r}
+anno_probe <- anno %>% group_by(PROBEID) %>% summarise(matches = n_distinct(SYMBOL))
+dim((anno_probe %>% filter(matches > 1)))
+
+anno_sym <- anno %>% group_by(SYMBOL) %>% summarise(matches = n_distinct(PROBEID))
+dim((anno_sym %>% filter(matches > 1)))
+```
+Finally, we can retrieve gene symbols for geneIDs
+
+```{r}
+# For Ctrl Vs Med23
+ctrl_med23.topAnn <- data.frame('geneSYM' = getSYMBOL(rownames(ctrl_med23.DE), 
+                                                      "hgu133plus2.db"), ctrl_med23.DE)
+head(ctrl_med23.topAnn, n = 20)
+```
+
+```{r}
+# For Ctrl Vs Elk1
+ctrl_elk1.topAnn <- data.frame('geneSYM' = getSYMBOL(rownames(ctrl_elk1.DE), 
+                                                     "hgu133plus2.db"), ctrl_elk1.DE)
+head(ctrl_elk1.topAnn, n = 20)
+```
+
+# 5. Gene Set Analysis
+After annotation, we can identify significant genes 
+```{r}
+# Select all expressed genes as background
+ctrl_med23.genesym <- ctrl_med23.topAnn$geneSYM
+ctrl_elk1.genesym <- ctrl_elk1.topAnn$geneSYM
+
+# Extract downregulated genes
+# Set different logFC cut-off for each pairs to be sure the number of downregulated genes in between 100 and 500
+ctrl_med23.genesym_down <- ctrl_med23.topAnn$geneSYM[ctrl_med23.topAnn$logFC < -1.5 
+                                                & ctrl_med23.topAnn$adj.P.Val < 0.01]
+ctrl_elk1.genesym_down <- ctrl_elk1.topAnn$geneSYM[ctrl_elk1.topAnn$logFC < -0.5 
+                                                & ctrl_elk1.topAnn$adj.P.Val < 0.01]
+
+# Remove 'NA' geneIDs
+ctrl_med23.genesym_down <- ctrl_med23.genesym_down[!is.na(ctrl_med23.genesym_down)]
+ctrl_elk1.genesym_down <- ctrl_elk1.genesym_down[!is.na(ctrl_elk1.genesym_down)]
+
+# Sort in ascending order
+ctrl_med23.genesym_down <- sort(as.character(ctrl_med23.genesym_down))
+ctrl_elk1.genesym_down <- sort(as.character(ctrl_elk1.genesym_down))
+
+# Check the number of downregulated genes
+length(ctrl_med23.genesym_down)
+length(ctrl_elk1.genesym_down)
+```
+
+```{r}
+# For Ctrl Vs Med23
+# Write IDs to file 
+write.table(ctrl_med23.genesym, file="GeneSym_ctrl_vs_med23_background.txt",
+            col.names=F, quote=F, row.names=F)
+write.table(ctrl_med23.genesym_down, file="GeneSym_ctrl_vs_med23_down.txt",
+            col.names=F, quote=F, row.names=F)
+```
+
+
+```{r}
+# For Ctrl Vs Elk1
+# Write IDs to file
+write.table(ctrl_elk1.genesym, file="GeneSym_ctrl_vs_elk1_background.txt",
+            col.names=F, quote=F, row.names=F)
+write.table(ctrl_elk1.genesym_down, file="GeneSym_ctrl_vs_elk1_down.txt",
+            col.names=F, quote=F, row.names=F)
+```
+
+## GSA results
+```{r}
+# The GSA report for Ctrl Vs. Med23
+htmltools::includeHTML("./GSAreport_ctrl_vs_med23.html")
+```
+
+```{r}
+# The GSA report for Ctrl Vs. Elk1
+htmltools::includeHTML("./GSAreport_ctrl_vs_elk1.html")
+```
+
+```{r}
+# The GSA report for Med23 Vs. Elk1
+htmltools::includeHTML("./GSAreport_med23_vs_elk1.html")
+```
+
+# RNA-Sequencing data
+
+## General info
+
+Read length: 101 bp
+
+Single/paired end sequencing: Paired end sequencing
+
+Platform used: Illumina HiSeq 2000
+
+# 1. Data Preparation
+MultiQC report of selected datasets from GSE40419 database. Datasets consist of specimen of lung adenocarcinoma and adjacent normal tissue samples from 6 replicates. 
+
+```{r eval=FALSE}
+htmltools::includeHTML("./TrimBoth_report.html")
+```
+
+
+## Pseudocount table
+
+```{r}
+# Load Ensembl dataset for human using the biomart package
+hsapiens <- useEnsembl(biomart="ensembl", dataset="hsapiens_gene_ensembl")
+
+# Create a list of available attributes for ensembl dataset
+atr <- listAttributes(hsapiens)
+data <- getBM(attributes = c('ensembl_gene_id', 'ensembl_transcript_id',
+                             'external_gene_name'), mart = hsapiens)
+
+tx2geneGtf <- dplyr::select(data, ensembl_transcript_id, ensembl_gene_id)
+tx2geneGtf <- dplyr::rename(tx2geneGtf, TXNAME = ensembl_transcript_id)
+tx2geneGtf <- dplyr::rename(tx2geneGtf, GENEID = ensembl_gene_id)
+
+head(tx2geneGtf)
+
+# List 'abundance.tsv' files from the kallisto output
+files <- list.files("./kallisto_quant/")
+files <- files[grep("abundance.tsv",files)]
+samples <- unlist(strsplit(files,"_"))[c(1:length(files))*2-1]
+files <- paste(rep("./kallisto_quant/",length(files)),files,sep="")
+names(files) <- samples
+
+# Load kallisto output files using the tximport function
+txi <- tximport(files, type = "kallisto", tx2gene = tx2geneGtf)
+
+# displays first few rows of the counts matrix
+head(txi$counts) 
+# displays the dimensions of the counts matrix
+dim(txi$counts) # 62697 12
+```
+## Sample Annotation
+
+```{r}
+# read annotation file
+sdrf_rnaseq <- read.delim("./GSE40419_selected_matrix.txt")
+# print only desired columns 
+print(sdrf_rnaseq[,c("Sample_title", "Run", "Sample_geo", "Sample_source", "Sample_organism", 
+                    "Sample_stage")])
+```
+
+# 2. Data Preprocessing
+##  Normalization
+
+```{r}
+cts <- txi$counts
+normMat <- txi$length
+
+normMat <- normMat/exp(rowMeans(log(normMat)))
+normCts <- cts/normMat
+
+# calculate the effective library size using 'calcNormFactors' function
+eff.lib <- calcNormFactors(normCts) * colSums(normCts)
+
+# combine the effective library sizes with the length factors
+normMat <- sweep(normMat, 2, eff.lib, "*")
+normMat <- log(normMat)
+```
+
+
+```{r}
+# creating a DGE list object
+Lung_DGE <- DGEList(cts)
+
+# assign the treatment groups to the 'group' column in DGE list
+Lung_DGE$samples$group <- as.factor(c("Normal", "Normal", "Normal", "Normal",
+                                     "Normal", "Normal", "Tumor", "Tumor",
+                                     "Tumor", "Tumor", "Tumor", "Tumor"))
+
+# scale the DGE list object by the normMat matrix
+Lung_DGE <- scaleOffset(Lung_DGE, normMat)
+```
+
+## Filtering
+
+```{r}
+Lung_DGE.raw <- Lung_DGE
+# identify genes that are expressed above a certain threshold
+keep <- filterByExpr(Lung_DGE)
+table(keep) # 40584 genes removed
+Lung_DGE <- Lung_DGE[keep, ] # 22113 genes kept
+# check whether the library size affected by filtering
+Lung_DGE$samples$lib.size / Lung_DGE.raw$samples$lib.size # not affected
+```
+
+
+For creating a matrix of CPMs within edgeR, the following code chunk can be used:
+```{r}
+# create a matrix of counts per million (CPM) using edgeR
+cpms <- cpm(Lung_DGE, offset = Lung_DGE$offset, log = FALSE)
+lcpms <- cpm(Lung_DGE, offset = Lung_DGE$offset, log = TRUE)
+```
+
+## MDS plot
+A multidimensional scaling plot is generated to visualize the sample clustering. 
+```{r}
+# Add 'sample_gse' column to Lung_DGE$samples
+Lung_DGE$samples$sample_gse <- colnames(Lung_DGE)
+```
+
+```{r}
+mds <- limma::plotMDS(lcpms, dim = c(1,5), gene.selection = 'pairwise', plot = FALSE)
+
+ggplotMDS <- function(mds, metadata, param, dim1, dim2, label){
+  
+  dataMDS <- data.frame(mds$eigen.vectors)
+  
+  i <- metadata[colnames(metadata) == param]
+  l <- metadata[colnames(metadata) == label]
+  
+  plot <- ggplot(data = dataMDS, aes(x = dataMDS[,dim1],
+                                     y = dataMDS[,dim2])) +
+    geom_point(aes(colour = as.factor(i[,1])), size = 2)+
+    labs(x = paste0("Dimension", dim1), y = paste0("Dimension", dim2),
+         colour = param) +
+    geom_text(aes(label = l[,1], colour = as.factor(i[,1])),
+              size = 2.8, vjust = -0.5) +
+    theme(axis.title.x = element_text(size = 12),
+          axis.title.y = element_text(size = 12),
+          legend.text = element_text(size  = 10),
+          legend.title = element_text(size = 11, face = "bold"))
+  
+return(plot)
+}
+```
+
+```{r}
+ggplotMDS(mds, as.data.frame(Lung_DGE$samples), 'group', 1, 2, 'sample_gse')
+```
+
+# 3. Differential Expression Analysis
+## Design matrix
+
+```{r}
+# create design matrix using the 'group' variable without intercept
+Lung_DGE$samples$group <- as.factor(Lung_DGE$samples$group)
+design_Lung_DGE <- model.matrix(~0+group, data = Lung_DGE$samples)
+colnames(design_Lung_DGE) <- levels(Lung_DGE$samples$group)
+design_Lung_DGE
+```
+
+```{r}
+# estimate dispersion of gene expression data
+Lung_DGE <- estimateDisp(Lung_DGE, design = design_Lung_DGE)
+```
+
+
+```{r}
+# BCV (biological coefficient of variation) plot
+plotBCV(Lung_DGE)
+```
+
+
+```{r}
+# A generalized linear model is fitted to RNA-seq data
+fit_Lung <- glmQLFit(Lung_DGE, design_Lung_DGE)
+```
+
+```{r}
+# Plot the quasi-likelihood dispersions
+plotQLDisp(fit_Lung)
+```
+
+Make a contrast matrix to specify pairwise comparisons between 'Tumor' and 'Normal' group.
+```{r}
+# create contrast matrix
+cont.matrix <- makeContrasts("Tumor - Normal", levels=design_Lung_DGE)
+cont.matrix
+```
+
+Perform quasi-likelihood F-test to detect differential expressed genes between 'Tumor' and adjacent 'Normal' samples in the dataset. 
+```{r}
+# Quasi-likelihood F-tests 
+qlf.mut.wt <- glmQLFTest(fit_Lung, contrast=cont.matrix)
+```
+
+Extract top-ranked differentially expressed genes.
+```{r}
+top.qlf.mut.wt <- topTags(qlf.mut.wt, n=Inf) #default sort.by is p-value
+# Number of genes with FDR < 0.01
+sum(top.qlf.mut.wt$table$FDR < 0.01) # 1293 genes
+head(top.qlf.mut.wt)
+```
+
+
+# 4. Data visualization
+## MA plot
+
+```{r}
+with(qlf.mut.wt$table, plot(logCPM, logFC, pch=16, cex=0.2))
+with(qlf.mut.wt$table, points(logCPM[p.adjust(PValue)<0.05], logFC[p.adjust(PValue)<0.05],
+                              pch=16, col="red", cex=0.2))
+```
+
+## Volcano plot
+
+```{r}
+with(qlf.mut.wt$table, plot(logFC, -log(PValue), pch=16, cex=0.2))
+with(qlf.mut.wt$table, points(logFC[p.adjust(PValue)<0.05], -log(PValue)[p.adjust(PValue)<0.05],
+                              pch=16, col="red", cex=0.2))
+```
+
+## Histogram
+
+```{r}
+# p-value and FDR histogram
+par(mfrow=c(1,2))
+hist(top.qlf.mut.wt$table$PValue)  
+hist(top.qlf.mut.wt$table$FDR)
+```
+
+## Boxplot
+
+```{r}
+par(mfrow=c(1,2))
+boxplot(cpms[which(rownames(cpms)==rownames(top.qlf.mut.wt$table)[1]),]~Lung_DGE$samples$group,
+        ylab="Cpm",xlab="Group")
+
+boxplot(lcpms[which(rownames(lcpms)==rownames(top.qlf.mut.wt$table)[1]),]~Lung_DGE$samples$group,
+        ylab="log(Cpm)",xlab="Group")
+```
+
+# 5. Gene Set Analysis
+
+```{r}
+topgenes <- top.qlf.mut.wt$table
+
+# add Entrez IDs to the table by using Ensembl as keys
+topgenes$EntrezID <- mapIds(org.Hs.eg.db, 
+                    keys=rownames(top.qlf.mut.wt), 
+                    column="ENTREZID", 
+                    keytype="ENSEMBL")
+
+# set the background ids
+ids_background <- topgenes$EntrezID
+
+# filter the downregulated genes based on FDR and logFC threshold values
+topgenes <- topgenes[(topgenes$FDR < 0.01) & (topgenes$logFC < -1.5),]
+# remove rows with NA values
+topgenes <- na.omit(topgenes)
+dim(topgenes) #480genes
+
+# add a dataframe of gene lengths that match with top genes
+lengthdf <- as.data.frame(rowMeans(txi$length))
+matching_rows <- match(rownames(topgenes), rownames(lengthdf))
+topgenes$length <- lengthdf[matching_rows, ]
+
+head(topgenes)
+```
+
+```{r}
+# Write Entrez IDs of background and downregulated genes into txt.file
+write.table(ids_background, file="Entrez_gene_ids_background.txt",
+            col.names=F, quote=F, row.names=F)
+
+write.table(topgenes, file="Entrez_gene_ids_down_sign.txt",
+            col.names=F, quote=F, row.names=F)
+```
+
+
+Pathway analysis using kegga function.
+```{r}
+## Pathway analysis
+kegg_rna <- kegga(topgenes$EntrezID, species="Hs", 
+                  universe=ids_background, trend = topgenes$length)
+
+## Sort results and calculate FDR
+kegg_rna <- kegg_rna[sort(kegg_rna$P.DE,index.return=T)$ix,]
+kegg_rna$P.DE.adj <- p.adjust(kegg_rna$P.DE, n=nrow(kegg_rna), 
+                              method="BH")
+head(kegg_rna)
+
+## Write results
+write.table(kegg_rna, file="GSA_RNAseq_kegga.txt", col.names = T, 
+            row.names = F, quote = F, sep="\t")
+```
